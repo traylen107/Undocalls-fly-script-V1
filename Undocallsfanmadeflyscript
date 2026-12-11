@@ -1,135 +1,818 @@
 
--- Fly GUI Script
--- LocalScript
+--========================================================
+-- UNDOCALLS v5.0
+-- Place this LocalScript in:
+-- StarterPlayer > StarterPlayerScripts
+-- Intended for your own Roblox Studio experience.
+--========================================================
 
+-- SERVICES
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
 
+-- CONFIG
+local FLY_SPEED = 65
+local DISCORD_INVITE = "https://discord.gg/bbvgqQuK4k"
+
+-- STATE
 local flying = false
-local speed = 50
-local connection
-local bodyVelocity
-local bodyGyro
+local noclip = false
+local character
+local humanoid
+local root
+local flyVelocity
+local flyGyro
+local previousAutoRotate
+local collisionCache = {}
+local selectedPlayer
+local currentPage = "Home"
 
--- GUI
-local gui = Instance.new("ScreenGui")
-gui.Name = "FlyHub"
-gui.ResetOnSpawn = false
-gui.Parent = player:WaitForChild("PlayerGui")
+-- AVATAR CACHE
+local thumbnailCache = {}
+local thumbnailPending = {}
+local profileRequestId = 0
 
-local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 300, 0, 145)
-frame.Position = UDim2.new(0.5, -110, 0.5, -72)
-frame.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
-frame.Parent = gui
+--========================================================
+-- THEME
+--========================================================
 
-local corner = Instance.new("UICorner")
-corner.CornerRadius = UDim.new(0, 12)
-corner.Parent = frame
+local T = {
+    Background = Color3.fromRGB(12, 14, 23),
+    Sidebar = Color3.fromRGB(17, 20, 32),
 
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, 0, 0, 40)
-title.BackgroundTransparency = 1
-title.Text = "Undocalls fly script - fanmade"
-title.TextColor3 = Color3.fromRGB(255, 255, 255)
-title.TextSize = 20
-title.Font = Enum.Font.GothamBold
-title.Parent = frame
+    Card = Color3.fromRGB(23, 27, 43),
+    CardLight = Color3.fromRGB(30, 36, 55),
+    CardHover = Color3.fromRGB(39, 46, 69),
 
-local toggle = Instance.new("TextButton")
-toggle.Size = UDim2.new(0.8, 0, 0, 42)
-toggle.Position = UDim2.new(0.1, 0, 0, 55)
-toggle.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
-toggle.Text = "FLY: OFF"
-toggle.TextColor3 = Color3.new(1, 1, 1)
-toggle.TextSize = 16
-toggle.Font = Enum.Font.GothamBold
-toggle.Parent = frame
+    Accent = Color3.fromRGB(111, 105, 255),
+    Accent2 = Color3.fromRGB(174, 105, 255),
 
-local buttonCorner = Instance.new("UICorner")
-buttonCorner.CornerRadius = UDim.new(0, 8)
-buttonCorner.Parent = toggle
+    Text = Color3.fromRGB(243, 244, 255),
+    Muted = Color3.fromRGB(143, 151, 174),
+
+    Green = Color3.fromRGB(67, 205, 150),
+    Red = Color3.fromRGB(236, 91, 112),
+
+    Border = Color3.fromRGB(47, 54, 76)
+}
+
+--========================================================
+-- HELPERS
+--========================================================
+
+local function create(className, properties, parent)
+    local object = Instance.new(className)
+
+    for property, value in pairs(properties) do
+        object[property] = value
+    end
+
+    object.Parent = parent
+    return object
+end
+
+local function round(object, radius)
+    create("UICorner", {
+        CornerRadius = UDim.new(0, radius or 12)
+    }, object)
+end
+
+local function outline(object, color, thickness)
+    create("UIStroke", {
+        Color = color or T.Border,
+        Thickness = thickness or 1,
+        Transparency = 0.12
+    }, object)
+end
+
+local function gradient(object, first, second, rotation)
+    create("UIGradient", {
+        Color = ColorSequence.new(first, second),
+        Rotation = rotation or 0
+    }, object)
+end
+
+local function makeLabel(parent, text, pos, size, fontSize, color, bold)
+    return create("TextLabel", {
+        Position = pos,
+        Size = size,
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = color or T.Text,
+        TextSize = fontSize or 13,
+        Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextWrapped = true
+    }, parent)
+end
+
+local function makeButton(parent, text, pos, size, color)
+    local btn = create("TextButton", {
+        Position = pos,
+        Size = size,
+        BackgroundColor3 = color or T.CardLight,
+        BorderSizePixel = 0,
+        Text = text,
+        TextColor3 = T.Text,
+        TextSize = 12,
+        Font = Enum.Font.GothamBold,
+        AutoButtonColor = false
+    }, parent)
+
+    round(btn, 11)
+    return btn
+end
+
+local function makeCard(parent, pos, size)
+    local object = create("Frame", {
+        Position = pos,
+        Size = size,
+        BackgroundColor3 = T.Card,
+        BorderSizePixel = 0
+    }, parent)
+
+    round(object, 15)
+    outline(object)
+    return object
+end
+
+local function updateToggle(btn, name, enabled)
+    btn.Text = name .. "                    " ..
+        (enabled and "ON" or "OFF")
+
+    btn.BackgroundColor3 = enabled and
+        Color3.fromRGB(30, 76, 66) or T.CardLight
+
+    local border = btn:FindFirstChildOfClass("UIStroke")
+
+    if border then
+        border.Color = enabled and T.Green or T.Border
+    end
+end
+
+--========================================================
+-- PLAYER THUMBNAILS
+--========================================================
+
+local function setThumbnail(imageLabel, userId, isCurrent)
+    if thumbnailCache[userId] then
+        imageLabel.Image = thumbnailCache[userId]
+        return
+    end
+
+    local record = {
+        imageLabel = imageLabel,
+        isCurrent = isCurrent
+    }
+
+    if thumbnailPending[userId] then
+        table.insert(thumbnailPending[userId], record)
+        return
+    end
+
+    thumbnailPending[userId] = {record}
+
+    task.spawn(function()
+        local success, image = pcall(function()
+            local content = Players:GetUserThumbnailAsync(
+                userId,
+                Enum.ThumbnailType.HeadShot,
+                Enum.ThumbnailSize.Size100x100
+            )
+
+            return content
+        end)
+
+        if success then
+            thumbnailCache[userId] = image
+        end
+
+        local waiting = thumbnailPending[userId] or {}
+        thumbnailPending[userId] = nil
+
+        for _, request in ipairs(waiting) do
+            local labelObject = request.imageLabel
+            local valid = not request.isCurrent or request.isCurrent()
+
+            if success and labelObject.Parent and valid then
+                labelObject.Image = image
+            end
+        end
+    end)
+end
+
+--========================================================
+-- CHARACTER
+--========================================================
+
+local function loadCharacter(char)
+    character = char
+    humanoid = char:WaitForChild("Humanoid")
+    root = char:WaitForChild("HumanoidRootPart")
+    collisionCache = {}
+end
+
+if player.Character then
+    loadCharacter(player.Character)
+else
+    loadCharacter(player.CharacterAdded:Wait())
+end
+
+--========================================================
+-- REMOVE PREVIOUS GUI
+--========================================================
+
+local oldGui = playerGui:FindFirstChild("Undocalls")
+
+if oldGui then
+    oldGui:Destroy()
+end
+
+--========================================================
+-- SCREEN GUI
+--========================================================
+
+local gui = create("ScreenGui", {
+    Name = "Undocalls",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 30
+}, playerGui)
+
+local main = create("Frame", {
+    Name = "MainWindow",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(800, 560),
+    BackgroundColor3 = T.Background,
+    BorderSizePixel = 0,
+    ClipsDescendants = true
+}, gui)
+
+round(main, 18)
+outline(main, T.Border, 1.2)
+
+-- RESPONSIVE SCALE
+local uiScale = create("UIScale", {
+    Scale = 1
+}, main)
+
+local function updateScale()
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+
+    local viewport = camera.ViewportSize
+
+    local scale = math.min(
+        1,
+        (viewport.X - 24) / 800,
+        (viewport.Y - 24) / 560
+    )
+
+    uiScale.Scale = math.max(0.55, scale)
+end
+
+updateScale()
+
+if workspace.CurrentCamera then
+    workspace.CurrentCamera:GetPropertyChangedSignal(
+        "ViewportSize"
+    ):Connect(updateScale)
+end
+
+--========================================================
+-- HEADER
+--========================================================
+
+local accentLine = create("Frame", {
+    Size = UDim2.new(1, 0, 0, 3),
+    BackgroundColor3 = T.Accent,
+    BorderSizePixel = 0
+}, main)
+
+gradient(accentLine, T.Accent, T.Accent2, 0)
+
+local header = create("Frame", {
+    Position = UDim2.fromOffset(0, 3),
+    Size = UDim2.new(1, 0, 0, 65),
+    BackgroundColor3 = T.Sidebar,
+    BorderSizePixel = 0,
+    Active = true
+}, main)
+
+local logo = create("Frame", {
+    Position = UDim2.fromOffset(17, 12),
+    Size = UDim2.fromOffset(40, 40),
+    BackgroundColor3 = T.Accent,
+    BorderSizePixel = 0
+}, header)
+
+round(logo, 13)
+gradient(logo, T.Accent, T.Accent2, 40)
+
+local logoText = makeLabel(
+    logo,
+    "U",
+    UDim2.new(),
+    UDim2.new(1, 0, 1, 0),
+    21,
+    Color3.new(1, 1, 1),
+    true
+)
+
+logoText.TextXAlignment = Enum.TextXAlignment.Center
+
+makeLabel(
+    header,
+    "UNDOCALLS",
+    UDim2.fromOffset(68, 11),
+    UDim2.fromOffset(220, 26),
+    17,
+    T.Text,
+    true
+)
+
+makeLabel(
+    header,
+    "PLAYER UTILITY INTERFACE",
+    UDim2.fromOffset(69, 36),
+    UDim2.fromOffset(230, 17),
+    9,
+    T.Muted,
+    true
+)
+
+local onlineLabel = makeLabel(
+    header,
+    "●  ONLINE",
+    UDim2.new(1, -135, 0, 0),
+    UDim2.fromOffset(85, 65),
+    10,
+    T.Green,
+    true
+)
+
+local minimize = makeButton(
+    header,
+    "—",
+    UDim2.new(1, -45, 0, 17),
+    UDim2.fromOffset(29, 29)
+)
+
+minimize.TextSize = 17
+
+--========================================================
+-- DRAGGING
+--========================================================
+
+local dragging = false
+local dragStart
+local startPosition
+
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+        dragging = true
+        dragStart = input.Position
+        startPosition = main.Position
+    end
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if dragging and (
+        input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch
+    ) then
+
+        local delta = input.Position - dragStart
+
+        main.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y
+        )
+    end
+end)
+
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+
+        dragging = false
+    end
+end)
+
+--========================================================
+-- MINIMIZE / REOPEN
+--========================================================
+
+local launcher = makeButton(
+    gui,
+    "UNDOCALLS   ↑",
+    UDim2.fromOffset(20, 160),
+    UDim2.fromOffset(150, 42),
+    T.Accent
+)
+
+launcher.Visible = false
+gradient(launcher, T.Accent, T.Accent2, 0)
+
+minimize.MouseButton1Click:Connect(function()
+    main.Visible = false
+    launcher.Visible = true
+end)
+
+launcher.MouseButton1Click:Connect(function()
+    main.Visible = true
+    launcher.Visible = false
+end)
+
+UIS.InputBegan:Connect(function(input, processed)
+    if processed then return end
+
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        main.Visible = not main.Visible
+        launcher.Visible = not main.Visible
+    end
+end)
+
+--========================================================
+-- SIDEBAR
+--========================================================
+
+local sidebar = create("Frame", {
+    Position = UDim2.fromOffset(0, 68),
+    Size = UDim2.new(0, 176, 1, -68),
+    BackgroundColor3 = T.Sidebar,
+    BorderSizePixel = 0
+}, main)
+
+create("Frame", {
+    Position = UDim2.new(1, -1, 0, 0),
+    Size = UDim2.new(0, 1, 1, 0),
+    BackgroundColor3 = T.Border,
+    BorderSizePixel = 0
+}, sidebar)
+
+local content = create("Frame", {
+    Position = UDim2.fromOffset(176, 68),
+    Size = UDim2.new(1, -176, 1, -68),
+    BackgroundTransparency = 1,
+    ClipsDescendants = true
+}, main)
+
+makeLabel(
+    sidebar,
+    "MAIN MENU",
+    UDim2.fromOffset(18, 19),
+    UDim2.fromOffset(135, 20),
+    9,
+    T.Muted,
+    true
+)
+
+--========================================================
+-- PAGES
+--========================================================
+
+local function makePage()
+    return create("Frame", {
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundTransparency = 1,
+        Visible = false
+    }, content)
+end
+
+local homePage = makePage()
+local playersPage = makePage()
+local creditsPage = makePage()
+
+homePage.Visible = true
+
+--========================================================
+-- NAVIGATION
+--========================================================
+
+local navButtons = {}
+
+local function setPage(pageName)
+    currentPage = pageName
+
+    homePage.Visible = pageName == "Home"
+    playersPage.Visible = pageName == "Players"
+    creditsPage.Visible = pageName == "Credits"
+
+    for name, btn in pairs(navButtons) do
+        local active = name == pageName
+
+        btn.BackgroundColor3 = active and
+            Color3.fromRGB(42, 45, 79) or T.Sidebar
+
+        btn.TextColor3 = active and T.Text or T.Muted
+
+        local marker = btn:FindFirstChild("Marker")
+
+        if marker then
+            marker.Visible = active
+        end
+    end
+end
+
+local function makeNav(name, symbol, y)
+    local btn = makeButton(
+        sidebar,
+        symbol .. "     " .. name,
+        UDim2.fromOffset(10, y),
+        UDim2.fromOffset(156, 44),
+        T.Sidebar
+    )
+
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.TextSize = 12
+
+    create("UIPadding", {
+        PaddingLeft = UDim.new(0, 14)
+    }, btn)
+
+    local marker = create("Frame", {
+        Name = "Marker",
+        Position = UDim2.new(1, -4, 0, 9),
+        Size = UDim2.new(0, 3, 1, -18),
+        BackgroundColor3 = T.Accent2,
+        BorderSizePixel = 0,
+        Visible = false
+    }, btn)
+
+    round(marker, 3)
+
+    navButtons[name] = btn
+
+    btn.MouseButton1Click:Connect(function()
+        setPage(name)
+    end)
+end
+
+makeNav("Home", "⌂", 51)
+makeNav("Players", "♙", 103)
+makeNav("Credits", "★", 155)
+
+-- SIDEBAR ACCOUNT CARD
+local accountCard = makeCard(
+    sidebar,
+    UDim2.fromOffset(10, 449),
+    UDim2.fromOffset(156, 59)
+)
+
+local accountAvatar = create("ImageLabel", {
+    Position = UDim2.fromOffset(9, 9),
+    Size = UDim2.fromOffset(38, 38),
+    BackgroundColor3 = T.CardLight,
+    Image = "",
+    ScaleType = Enum.ScaleType.Crop,
+    BorderSizePixel = 0
+}, accountCard)
+
+round(accountAvatar, 11)
+
+setThumbnail(accountAvatar, player.UserId)
+
+makeLabel(
+    accountCard,
+    player.DisplayName,
+    UDim2.fromOffset(55, 10),
+    UDim2.fromOffset(95, 19),
+    10,
+    T.Text,
+    true
+)
+
+makeLabel(
+    accountCard,
+    "@" .. player.Name,
+    UDim2.fromOffset(55, 29),
+    UDim2.fromOffset(95, 17),
+    9,
+    T.Muted
+)
+
+--========================================================
+-- HOME PAGE
+--========================================================
+
+makeLabel(
+    homePage,
+    "Dashboard",
+    UDim2.fromOffset(20, 13),
+    UDim2.fromOffset(300, 28),
+    20,
+    T.Text,
+    true
+)
+
+makeLabel(
+    homePage,
+    "Welcome to your control panel.",
+    UDim2.fromOffset(21, 42),
+    UDim2.fromOffset(420, 18),
+    11,
+    T.Muted
+)
+
+-- WELCOME CARD
+local welcome = makeCard(
+    homePage,
+    UDim2.fromOffset(19, 74),
+    UDim2.fromOffset(586, 91)
+)
+
+gradient(welcome, T.CardLight, Color3.fromRGB(48, 38, 83), 0)
+
+makeLabel(
+    welcome,
+    "WELCOME BACK",
+    UDim2.fromOffset(18, 10),
+    UDim2.fromOffset(400, 17),
+    9,
+    T.Muted,
+    true
+)
+
+makeLabel(
+    welcome,
+    "HI, " .. string.upper(player.Name),
+    UDim2.fromOffset(18, 29),
+    UDim2.fromOffset(540, 30),
+    20,
+    T.Text,
+    true
+)
+
+local gameLabel = makeLabel(
+    welcome,
+    "GAME: DETECTING...",
+    UDim2.fromOffset(19, 63),
+    UDim2.fromOffset(545, 18),
+    10,
+    T.Muted,
+    true
+)
+
+-- STAT CARDS
+local function makeStat(title, x)
+    local object = makeCard(
+        homePage,
+        UDim2.fromOffset(x, 179),
+        UDim2.fromOffset(185, 81)
+    )
+
+    makeLabel(
+        object,
+        title,
+        UDim2.fromOffset(14, 10),
+        UDim2.fromOffset(155, 17),
+        9,
+        T.Muted,
+        true
+    )
+
+    return makeLabel(
+        object,
+        "--",
+        UDim2.fromOffset(14, 32),
+        UDim2.fromOffset(155, 35),
+        21,
+        T.Text,
+        true
+    )
+end
+
+local fpsValue = makeStat("FRAMES PER SECOND", 19)
+local pingValue = makeStat("NETWORK PING", 219)
+local playersValue = makeStat("SERVER PLAYERS", 419)
+
+-- MOVEMENT CARD
+local movement = makeCard(
+    homePage,
+    UDim2.fromOffset(19, 274),
+    UDim2.fromOffset(586, 171)
+)
+
+makeLabel(
+    movement,
+    "MOVEMENT",
+    UDim2.fromOffset(17, 13),
+    UDim2.fromOffset(300, 22),
+    12,
+    T.Text,
+    true
+)
+
+makeLabel(
+    movement,
+    "Control your character.",
+    UDim2.fromOffset(17, 37),
+    UDim2.fromOffset(300, 18),
+    10,
+    T.Muted
+)
+
+local flyButton = makeButton(
+    movement,
+    "FLY                    OFF",
+    UDim2.fromOffset(17, 68),
+    UDim2.fromOffset(265, 44)
+)
+
+local noclipButton = makeButton(
+    movement,
+    "NOCLIP                    OFF",
+    UDim2.fromOffset(300, 68),
+    UDim2.fromOffset(268, 44)
+)
+
+outline(flyButton)
+outline(noclipButton)
+
+makeLabel(
+    movement,
+    "W A S D  MOVE     •     SPACE  UP     •     LEFT CTRL  DOWN",
+    UDim2.fromOffset(18, 125),
+    UDim2.fromOffset(540, 20),
+    9,
+    T.Muted,
+    true
+)
+
+--========================================================
+-- FLY
+--========================================================
 
 local function stopFly()
     flying = false
 
-    if connection then
-        connection:Disconnect()
-        connection = nil
+    if flyVelocity then
+        flyVelocity:Destroy()
+        flyVelocity = nil
     end
 
-    if bodyVelocity then
-        bodyVelocity:Destroy()
-        bodyVelocity = nil
+    if flyGyro then
+        flyGyro:Destroy()
+        flyGyro = nil
     end
 
-    if bodyGyro then
-        bodyGyro:Destroy()
-        bodyGyro = nil
+    if humanoid then
+        humanoid.PlatformStand = false
+
+        if previousAutoRotate ~= nil then
+            humanoid.AutoRotate = previousAutoRotate
+        end
+
+        pcall(function()
+            humanoid:ChangeState(
+                Enum.HumanoidStateType.GettingUp
+            )
+        end)
     end
 
-    toggle.Text = "FLY: OFF"
-    toggle.BackgroundColor3 = Color3.fromRGB(190, 55, 55)
+    updateToggle(flyButton, "FLY", false)
 end
 
 local function startFly()
-    local character = player.Character
-    local root = character and character:FindFirstChild("HumanoidRootPart")
-
-    if not root then return end
+    if not root or not humanoid then
+        return
+    end
 
     flying = true
 
-    bodyVelocity = Instance.new("BodyVelocity")
-    bodyVelocity.MaxForce = Vector3.new(1e5, 1e5, 1e5)
-    bodyVelocity.Velocity = Vector3.zero
-    bodyVelocity.Parent = root
+    previousAutoRotate = humanoid.AutoRotate
+    humanoid.AutoRotate = false
+    humanoid.PlatformStand = true
 
-    bodyGyro = Instance.new("BodyGyro")
-    bodyGyro.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
-    bodyGyro.P = 10000
-    bodyGyro.Parent = root
+    flyVelocity = Instance.new("BodyVelocity")
+    flyVelocity.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+    flyVelocity.P = 12000
+    flyVelocity.Velocity = Vector3.zero
+    flyVelocity.Parent = root
 
-    toggle.Text = "FLY: ON"
-    toggle.BackgroundColor3 = Color3.fromRGB(45, 180, 100)
+    flyGyro = Instance.new("BodyGyro")
+    flyGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+    flyGyro.P = 9000
+    flyGyro.CFrame = workspace.CurrentCamera.CFrame
+    flyGyro.Parent = root
 
-    connection = RunService.RenderStepped:Connect(function()
-        if not flying then return end
-
-        local camera = workspace.CurrentCamera
-        local direction = Vector3.zero
-
-        if UIS:IsKeyDown(Enum.KeyCode.W) then
-            direction += camera.CFrame.LookVector
-        end
-        if UIS:IsKeyDown(Enum.KeyCode.S) then
-            direction -= camera.CFrame.LookVector
-        end
-        if UIS:IsKeyDown(Enum.KeyCode.A) then
-            direction -= camera.CFrame.RightVector
-        end
-        if UIS:IsKeyDown(Enum.KeyCode.D) then
-            direction += camera.CFrame.RightVector
-        end
-        if UIS:IsKeyDown(Enum.KeyCode.Space) then
-            direction += Vector3.yAxis
-        end
-        if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
-            direction -= Vector3.yAxis
-        end
-
-        bodyVelocity.Velocity = direction.Magnitude > 0
-            and direction.Unit * speed
-            or Vector3.zero
-
-        bodyGyro.CFrame = camera.CFrame
-    end)
+    updateToggle(flyButton, "FLY", true)
 end
 
-toggle.MouseButton1Click:Connect(function()
+flyButton.MouseButton1Click:Connect(function()
     if flying then
         stopFly()
     else
@@ -137,37 +820,738 @@ toggle.MouseButton1Click:Connect(function()
     end
 end)
 
--- Draggable GUI
-local dragging = false
-local dragStart
-local startPos
+--========================================================
+-- NOCLIP
+--========================================================
 
-title.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        dragging = true
-        dragStart = input.Position
-        startPos = frame.Position
+local function restoreCollisions()
+    for part, oldValue in pairs(collisionCache) do
+        if part and part.Parent then
+            part.CanCollide = oldValue
+        end
     end
+
+    collisionCache = {}
+end
+
+local function setNoclip(enabled)
+    noclip = enabled
+
+    if not noclip then
+        restoreCollisions()
+    end
+
+    updateToggle(noclipButton, "NOCLIP", noclip)
+end
+
+noclipButton.MouseButton1Click:Connect(function()
+    setNoclip(not noclip)
 end)
 
-UIS.InputChanged:Connect(function(input)
-    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-        local delta = input.Position - dragStart
-        frame.Position = UDim2.new(
-            startPos.X.Scale,
-            startPos.X.Offset + delta.X,
-            startPos.Y.Scale,
-            startPos.Y.Offset + delta.Y
+--========================================================
+-- PLAYERS PAGE
+--========================================================
+
+makeLabel(
+    playersPage,
+    "Players",
+    UDim2.fromOffset(20, 13),
+    UDim2.fromOffset(300, 28),
+    20,
+    T.Text,
+    true
+)
+
+makeLabel(
+    playersPage,
+    "Browse the people in your current server.",
+    UDim2.fromOffset(21, 42),
+    UDim2.fromOffset(500, 18),
+    11,
+    T.Muted
+)
+
+-- SEARCH
+local searchBox = create("TextBox", {
+    Position = UDim2.fromOffset(19, 76),
+    Size = UDim2.fromOffset(245, 39),
+    BackgroundColor3 = T.Card,
+    BorderSizePixel = 0,
+    Text = "",
+    PlaceholderText = "Search players...",
+    PlaceholderColor3 = T.Muted,
+    TextColor3 = T.Text,
+    TextSize = 11,
+    Font = Enum.Font.Gotham,
+    ClearTextOnFocus = false,
+    TextXAlignment = Enum.TextXAlignment.Left
+}, playersPage)
+
+round(searchBox, 11)
+outline(searchBox)
+
+create("UIPadding", {
+    PaddingLeft = UDim.new(0, 12),
+    PaddingRight = UDim.new(0, 10)
+}, searchBox)
+
+local rosterCount = makeLabel(
+    playersPage,
+    "SERVER ROSTER",
+    UDim2.fromOffset(20, 119),
+    UDim2.fromOffset(240, 17),
+    9,
+    T.Muted,
+    true
+)
+
+-- PLAYER LIST
+local playerList = create("ScrollingFrame", {
+    Position = UDim2.fromOffset(19, 145),
+    Size = UDim2.fromOffset(245, 293),
+    BackgroundColor3 = T.Card,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = T.Accent,
+    CanvasSize = UDim2.fromOffset(0, 0)
+}, playersPage)
+
+round(playerList, 13)
+outline(playerList)
+
+local listLayout = create("UIListLayout", {
+    Padding = UDim.new(0, 7),
+    SortOrder = Enum.SortOrder.LayoutOrder
+}, playerList)
+
+create("UIPadding", {
+    PaddingTop = UDim.new(0, 9),
+    PaddingLeft = UDim.new(0, 8),
+    PaddingRight = UDim.new(0, 8),
+    PaddingBottom = UDim.new(0, 9)
+}, playerList)
+
+-- PROFILE CARD
+local profile = makeCard(
+    playersPage,
+    UDim2.fromOffset(280, 76),
+    UDim2.fromOffset(325, 362)
+)
+
+makeLabel(
+    profile,
+    "PLAYER PROFILE",
+    UDim2.fromOffset(17, 15),
+    UDim2.fromOffset(280, 20),
+    10,
+    T.Muted,
+    true
+)
+
+local avatarBackground = create("Frame", {
+    Position = UDim2.fromOffset(18, 49),
+    Size = UDim2.fromOffset(82, 82),
+    BackgroundColor3 = T.CardLight,
+    BorderSizePixel = 0,
+    ClipsDescendants = true
+}, profile)
+
+round(avatarBackground, 19)
+outline(avatarBackground, T.Border)
+
+local profileAvatar = create("ImageLabel", {
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    Image = "",
+    ScaleType = Enum.ScaleType.Crop
+}, avatarBackground)
+
+round(profileAvatar, 19)
+
+local profileName = makeLabel(
+    profile,
+    "Select a player",
+    UDim2.fromOffset(114, 62),
+    UDim2.fromOffset(190, 25),
+    15,
+    T.Text,
+    true
+)
+
+local profileUsername = makeLabel(
+    profile,
+    "@username",
+    UDim2.fromOffset(115, 88),
+    UDim2.fromOffset(190, 19),
+    10,
+    T.Muted
+)
+
+local youLabel = makeLabel(
+    profile,
+    "",
+    UDim2.fromOffset(115, 110),
+    UDim2.fromOffset(180, 18),
+    9,
+    T.Green,
+    true
+)
+
+create("Frame", {
+    Position = UDim2.fromOffset(18, 151),
+    Size = UDim2.new(1, -36, 0, 1),
+    BackgroundColor3 = T.Border,
+    BorderSizePixel = 0
+}, profile)
+
+local userIdLabel = makeLabel(
+    profile,
+    "USER ID     —",
+    UDim2.fromOffset(19, 169),
+    UDim2.fromOffset(285, 23),
+    11,
+    T.Text
+)
+
+local ageLabel = makeLabel(
+    profile,
+    "ACCOUNT AGE     —",
+    UDim2.fromOffset(19, 204),
+    UDim2.fromOffset(285, 23),
+    11,
+    T.Text
+)
+
+local displayLabel = makeLabel(
+    profile,
+    "DISPLAY NAME     —",
+    UDim2.fromOffset(19, 239),
+    UDim2.fromOffset(285, 36),
+    11,
+    T.Text
+)
+
+local profileStatus = makeLabel(
+    profile,
+    "Select someone from the list.",
+    UDim2.fromOffset(19, 306),
+    UDim2.fromOffset(285, 28),
+    10,
+    T.Muted
+)
+
+--========================================================
+-- PLAYER PROFILE
+--========================================================
+
+local function showPlayer(target)
+    selectedPlayer = target
+    profileRequestId += 1
+
+    local thisRequest = profileRequestId
+
+    if not target then
+        profileAvatar.Image = ""
+        profileName.Text = "Select a player"
+        profileUsername.Text = "@username"
+        youLabel.Text = ""
+        userIdLabel.Text = "USER ID     —"
+        ageLabel.Text = "ACCOUNT AGE     —"
+        displayLabel.Text = "DISPLAY NAME     —"
+        profileStatus.Text = "Select someone from the list."
+        return
+    end
+
+    profileAvatar.Image = ""
+
+    profileName.Text = target.DisplayName
+    profileUsername.Text = "@" .. target.Name
+
+    youLabel.Text = target == player and "●  YOU" or ""
+
+    userIdLabel.Text = "USER ID     " .. target.UserId
+
+    ageLabel.Text = "ACCOUNT AGE     " ..
+        target.AccountAge .. " DAYS"
+
+    displayLabel.Text = "DISPLAY NAME     " ..
+        target.DisplayName
+
+    profileStatus.Text = "Currently in this server."
+
+    setThumbnail(
+        profileAvatar,
+        target.UserId,
+        function()
+            return profileRequestId == thisRequest
+                and selectedPlayer == target
+        end
+    )
+end
+
+--========================================================
+-- PLAYER LIST REFRESH
+--========================================================
+
+local function refreshPlayerList()
+    for _, child in ipairs(playerList:GetChildren()) do
+        if child:IsA("TextButton")
+            or child.Name == "EmptyMessage" then
+
+            child:Destroy()
+        end
+    end
+
+    local filter = string.lower(searchBox.Text)
+    local matches = {}
+
+    -- Includes the local player too.
+    for _, target in ipairs(Players:GetPlayers()) do
+        local nameMatch = string.find(
+            string.lower(target.Name),
+            filter,
+            1,
+            true
         )
+
+        local displayMatch = string.find(
+            string.lower(target.DisplayName),
+            filter,
+            1,
+            true
+        )
+
+        if filter == "" or nameMatch or displayMatch then
+            table.insert(matches, target)
+        end
+    end
+
+    table.sort(matches, function(a, b)
+        return string.lower(a.Name) < string.lower(b.Name)
+    end)
+
+    rosterCount.Text = "SERVER ROSTER  •  " ..
+        #Players:GetPlayers() .. " PLAYERS"
+
+    if #matches == 0 then
+        local empty = makeLabel(
+            playerList,
+            "No players found.",
+            UDim2.fromOffset(8, 8),
+            UDim2.new(1, -16, 0, 35),
+            11,
+            T.Muted
+        )
+
+        empty.Name = "EmptyMessage"
+    end
+
+    for index, target in ipairs(matches) do
+        local item = makeButton(
+            playerList,
+            "",
+            UDim2.new(),
+            UDim2.new(1, 0, 0, 54)
+        )
+
+        item.LayoutOrder = index
+
+        item.BackgroundColor3 =
+            target == selectedPlayer and T.CardHover or T.CardLight
+
+        -- AVATAR FRAME
+        local avatarFrame = create("Frame", {
+            Position = UDim2.fromOffset(8, 8),
+            Size = UDim2.fromOffset(38, 38),
+            BackgroundColor3 = T.Card,
+            BorderSizePixel = 0,
+            ClipsDescendants = true
+        }, item)
+
+        round(avatarFrame, 11)
+
+        -- ACTUAL ROBLOX PROFILE PICTURE
+        local thumbnail = create("ImageLabel", {
+            Size = UDim2.new(1, 0, 1, 0),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            Image = "",
+            ScaleType = Enum.ScaleType.Crop
+        }, avatarFrame)
+
+        round(thumbnail, 11)
+
+        setThumbnail(
+            thumbnail,
+            target.UserId,
+            function()
+                return thumbnail.Parent ~= nil
+            end
+        )
+
+        local shownName = target.DisplayName
+
+        if target == player then
+            shownName = shownName .. " (YOU)"
+        end
+
+        makeLabel(
+            item,
+            shownName,
+            UDim2.fromOffset(55, 7),
+            UDim2.new(1, -65, 0, 20),
+            10,
+            T.Text,
+            true
+        )
+
+        makeLabel(
+            item,
+            "@" .. target.Name,
+            UDim2.fromOffset(55, 28),
+            UDim2.new(1, -65, 0, 16),
+            9,
+            T.Muted
+        )
+
+        item.MouseButton1Click:Connect(function()
+            showPlayer(target)
+            refreshPlayerList()
+        end)
+    end
+
+    task.defer(function()
+        playerList.CanvasSize = UDim2.fromOffset(
+            0,
+            listLayout.AbsoluteContentSize.Y + 18
+        )
+    end)
+end
+
+searchBox:GetPropertyChangedSignal("Text"):Connect(
+    refreshPlayerList
+)
+
+listLayout:GetPropertyChangedSignal(
+    "AbsoluteContentSize"
+):Connect(function()
+    playerList.CanvasSize = UDim2.fromOffset(
+        0,
+        listLayout.AbsoluteContentSize.Y + 18
+    )
+end)
+
+Players.PlayerAdded:Connect(function()
+    refreshPlayerList()
+end)
+
+Players.PlayerRemoving:Connect(function(leaving)
+    if selectedPlayer == leaving then
+        showPlayer(nil)
+    end
+
+    refreshPlayerList()
+end)
+
+refreshPlayerList()
+
+--========================================================
+-- CREDITS PAGE
+--========================================================
+
+makeLabel(
+    creditsPage,
+    "Credits",
+    UDim2.fromOffset(20, 13),
+    UDim2.fromOffset(300, 28),
+    20,
+    T.Text,
+    true
+)
+
+makeLabel(
+    creditsPage,
+    "The people behind this project.",
+    UDim2.fromOffset(21, 42),
+    UDim2.fromOffset(500, 18),
+    11,
+    T.Muted
+)
+
+-- PROJECT
+local projectCard = makeCard(
+    creditsPage,
+    UDim2.fromOffset(19, 77),
+    UDim2.fromOffset(586, 77)
+)
+
+gradient(projectCard, T.CardLight, Color3.fromRGB(48, 38, 83), 0)
+
+makeLabel(
+    projectCard,
+    "PROJECT",
+    UDim2.fromOffset(17, 9),
+    UDim2.fromOffset(400, 17),
+    9,
+    T.Muted,
+    true
+)
+
+makeLabel(
+    projectCard,
+    "UNDOCALLS",
+    UDim2.fromOffset(17, 29),
+    UDim2.fromOffset(500, 30),
+    19,
+    T.Text,
+    true
+)
+
+-- DEVELOPER
+local developerCard = makeCard(
+    creditsPage,
+    UDim2.fromOffset(19, 171),
+    UDim2.fromOffset(586, 79)
+)
+
+makeLabel(
+    developerCard,
+    "DEVELOPER",
+    UDim2.fromOffset(17, 9),
+    UDim2.fromOffset(400, 17),
+    9,
+    T.Muted,
+    true
+)
+
+makeLabel(
+    developerCard,
+    "taimoneyraps",
+    UDim2.fromOffset(17, 30),
+    UDim2.fromOffset(500, 28),
+    17,
+    T.Text,
+    true
+)
+
+-- IDEA / INSPIRATION
+local ideaCard = makeCard(
+    creditsPage,
+    UDim2.fromOffset(19, 267),
+    UDim2.fromOffset(586, 163)
+)
+
+makeLabel(
+    ideaCard,
+    "IDEA / INSPIRATION",
+    UDim2.fromOffset(17, 12),
+    UDim2.fromOffset(400, 17),
+    9,
+    T.Muted,
+    true
+)
+
+local inviteButton = makeButton(
+    ideaCard,
+    "UNDOCALLS  ↗",
+    UDim2.fromOffset(17, 40),
+    UDim2.fromOffset(235, 42),
+    T.Accent
+)
+
+gradient(inviteButton, T.Accent, T.Accent2, 0)
+
+local inviteBox = create("TextBox", {
+    Position = UDim2.fromOffset(17, 96),
+    Size = UDim2.fromOffset(550, 40),
+    BackgroundColor3 = T.CardLight,
+    BorderSizePixel = 0,
+    Text = "",
+    PlaceholderText = "Discord invite appears here",
+    PlaceholderColor3 = T.Muted,
+    TextColor3 = T.Text,
+    TextSize = 11,
+    Font = Enum.Font.Gotham,
+    ClearTextOnFocus = false,
+    TextEditable = true,
+    Visible = false
+}, ideaCard)
+
+round(inviteBox, 10)
+outline(inviteBox)
+
+inviteButton.MouseButton1Click:Connect(function()
+    inviteBox.Visible = true
+    inviteBox.Text = DISCORD_INVITE
+    inviteBox:CaptureFocus()
+
+    task.defer(function()
+        inviteBox.SelectionStart = 1
+        inviteBox.CursorPosition = #DISCORD_INVITE + 1
+    end)
+end)
+
+makeLabel(
+    creditsPage,
+    "Click Undocalls to reveal the Discord invite and copy it.",
+    UDim2.fromOffset(20, 443),
+    UDim2.fromOffset(550, 24),
+    10,
+    T.Muted
+)
+
+--========================================================
+-- GAME DETECTION
+--========================================================
+
+task.spawn(function()
+    local success, info = pcall(function()
+        return MarketplaceService:GetProductInfo(game.PlaceId)
+    end)
+
+    if success and info and info.Name then
+        gameLabel.Text = "GAME: " .. info.Name
+    else
+        gameLabel.Text = "PLACE ID: " .. tostring(game.PlaceId)
     end
 end)
 
-UIS.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        dragging = false
+--========================================================
+-- PLAYER COUNT
+--========================================================
+
+local function updatePlayerCount()
+    playersValue.Text = tostring(#Players:GetPlayers())
+        .. " / " .. tostring(Players.MaxPlayers)
+end
+
+Players.PlayerAdded:Connect(updatePlayerCount)
+Players.PlayerRemoving:Connect(updatePlayerCount)
+
+updatePlayerCount()
+
+--========================================================
+-- FPS AND PING
+--========================================================
+
+local frames = 0
+local lastStatsUpdate = os.clock()
+
+RunService.RenderStepped:Connect(function()
+    frames += 1
+
+    local now = os.clock()
+
+    if now - lastStatsUpdate >= 1 then
+        local elapsed = now - lastStatsUpdate
+        local fps = math.floor(frames / elapsed + 0.5)
+
+        fpsValue.Text = tostring(fps)
+
+        local ping = "--"
+
+        pcall(function()
+            ping = tostring(math.floor(
+                Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+                + 0.5
+            )) .. " ms"
+        end)
+
+        pingValue.Text = ping
+
+        frames = 0
+        lastStatsUpdate = now
     end
 end)
 
-player.CharacterAdded:Connect(function()
+--========================================================
+-- FLY MOVEMENT UPDATE
+--========================================================
+
+RunService.RenderStepped:Connect(function()
+    if flying and root and flyVelocity and flyGyro then
+        local camera = workspace.CurrentCamera
+        local direction = Vector3.zero
+
+        if UIS:IsKeyDown(Enum.KeyCode.W) then
+            direction += camera.CFrame.LookVector
+        end
+
+        if UIS:IsKeyDown(Enum.KeyCode.S) then
+            direction -= camera.CFrame.LookVector
+        end
+
+        if UIS:IsKeyDown(Enum.KeyCode.A) then
+            direction -= camera.CFrame.RightVector
+        end
+
+        if UIS:IsKeyDown(Enum.KeyCode.D) then
+            direction += camera.CFrame.RightVector
+        end
+
+        if UIS:IsKeyDown(Enum.KeyCode.Space) then
+            direction += Vector3.yAxis
+        end
+
+        if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then
+            direction -= Vector3.yAxis
+        end
+
+        if direction.Magnitude > 0 then
+            flyVelocity.Velocity = direction.Unit * FLY_SPEED
+        else
+            flyVelocity.Velocity = Vector3.zero
+        end
+
+        flyGyro.CFrame = camera.CFrame
+    end
+end)
+
+--========================================================
+-- NOCLIP UPDATE
+--========================================================
+
+RunService.Stepped:Connect(function()
+    if not noclip or not character then
+        return
+    end
+
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if collisionCache[part] == nil then
+                collisionCache[part] = part.CanCollide
+            end
+
+            part.CanCollide = false
+        end
+    end
+end)
+
+--========================================================
+-- RESPAWN HANDLING
+--========================================================
+
+player.CharacterRemoving:Connect(function()
     stopFly()
+    setNoclip(false)
+
+    character = nil
+    humanoid = nil
+    root = nil
 end)
+
+player.CharacterAdded:Connect(function(char)
+    loadCharacter(char)
+end)
+
+--========================================================
+-- INITIALIZE
+--========================================================
+
+setPage("Home")
+
+updateToggle(flyButton, "FLY", false)
+updateToggle(noclipButton, "NOCLIP", false)
+
+print("UNDOCALLS v5.0 loaded successfully!")
